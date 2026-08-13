@@ -1,0 +1,6 @@
+waypoints:
+  - {north: 0,  east: 0,  yaw_deg: 0, hold_sec: 2}
+  - {north: 20, east: 0,  yaw_deg: 0, hold_sec: 1}
+  - {north: 20, east: 20, yaw_deg: 90, hold_sec: 1}
+  - {north: 0,  east: 20, yaw_deg: 180, hold_sec: 1}
+  - {north: 0,  east: 0,  yaw_deg: 270, hold_sec: 2}

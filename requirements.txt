@@ -1,0 +1,29 @@
+# Core scientific stack
+numpy==1.26.4
+pyyaml
+matplotlib
+
+# PyTorch / LAR-IQA
+torch
+torchvision
+timm
+pillow
+opencv-python-headless==4.11.0.86
+efficient-kan
+
+# UAV / MAVSDK
+mavsdk
+grpcio
+
+# Training / logging
+tensorboard
+
+# Downstream vision
+ultralytics
+albumentations
+
+# NOTE:
+# rclpy and cv_bridge are provided by ROS 2 Humble through apt.
+# Do not install them with pip.
+scikit-learn
+pandas

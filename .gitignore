@@ -1,0 +1,122 @@
+# ============================================================
+# Python
+# ============================================================
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# ============================================================
+# IDE / OS
+# ============================================================
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# ============================================================
+# Trained model weights / exported models
+# ============================================================
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.onnx.data
+*.engine
+*.torchscript
+
+# ============================================================
+# RL checkpoints / training runs / TensorBoard
+# ============================================================
+checkpoints/
+rl/checkpoints/
+runs/
+rl/runs/
+tensorboard/
+events.out.tfevents.*
+
+# ============================================================
+# Logs
+# ============================================================
+logs/
+*.log
+
+# ============================================================
+# Generated evaluation results
+# ============================================================
+
+evaluation/results/*
+evaluation/figures/*
+evaluation/degradation/results/*
+evaluation/*_results/*
+evaluation/*_benchmark*/
+evaluation/*_output/
+
+!evaluation/results/.gitkeep
+!evaluation/degradation/results/.gitkeep
+
+# ============================================================
+# Generated images / videos
+# Keep assets/ itself, but ignore generated contents
+# ============================================================
+assets/figures/*
+assets/screenshots/*
+assets/videos/*
+
+!assets/figures/.gitkeep
+!assets/screenshots/.gitkeep
+!assets/videos/.gitkeep
+
+# ============================================================
+# Datasets
+# ============================================================
+datasets/
+data/
+dataset/
+images/train/
+images/val/
+images/test/
+
+# Common ML dataset files
+*.npy
+*.npz
+*.pkl
+*.pickle
+
+# ============================================================
+# UAV / ROS / Gazebo generated material
+# ============================================================
+build/
+install/
+log/
+*.ulg
+*.bag
+*.db3
+
+# Local environment / secrets
+.env
+.env.*
+wandb/
+
+# ============================================================
+# Temporary / backup files
+# ============================================================
+*.bak
+*.backup
+*.tmp
+*.swp
+*~
+_backup_*/
+*_backup_*
+*_before_*

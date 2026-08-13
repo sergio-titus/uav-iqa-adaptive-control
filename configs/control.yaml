@@ -1,0 +1,64 @@
+# ============================================================
+# COMMON CONTROL CONFIGURATION
+# ============================================================
+
+quality:
+  minimum: 0.65
+
+  # 0.65-0.70 is considered the efficient operating region:
+  # acceptable visual quality with room for the controller
+  # to exploit altitude and speed.
+  efficient_upper: 0.70
+
+altitude:
+  min_m: 15.0
+  max_m: 60.0
+  initial_m: 25.0
+  step_m: 1.0
+
+speed:
+  min_mps: 1.0
+  max_mps: 10.0
+  initial_mps: 4.0
+  step_mps: 1.0
+
+navigation:
+  waypoint_acceptance_m: 3.0
+  lookahead_m: 6.0
+  heartbeat_hz: 10.0
+  reverse_at_end: true
+
+# ============================================================
+# PID BASELINE
+# ============================================================
+#
+# PID is a conventional comparison baseline.
+# These rules are NOT used by DDQN or PPO.
+# ============================================================
+
+pid:
+  kp: 8.0
+  ki: 0.0
+  kd: 1.0
+  integral_limit: 0.20
+
+# ============================================================
+# RL OBJECTIVE
+# ============================================================
+reward:
+
+  # Quality is the dominant objective.
+  quality_weight: 4.0
+
+  # Strong penalty when image quality falls below Q=0.65.
+  low_quality_weight: 30.0
+
+  # Altitude becomes useful when sufficient quality is
+  # preserved.
+  altitude_weight: 0.6
+
+  # Speed represents mission-time efficiency.
+  speed_weight: 0.90
+
+  # Small regularization against excessive command oscillation.
+  action_change_weight: 0.0

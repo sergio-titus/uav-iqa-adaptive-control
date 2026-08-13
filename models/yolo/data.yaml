@@ -1,0 +1,8 @@
+path: /kaggle/input/datasets/sergiokoffi01/pobed-dataset/pobed/yolo
+train: images/train
+val: images/val
+names:
+  0: larvae
+  1: adult_beetle
+  2: egg_cluster
+test: images/test

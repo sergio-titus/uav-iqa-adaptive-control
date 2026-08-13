@@ -1,0 +1,9 @@
+path: /mnt/d/Downloads/pobed/yolo
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: larvae
+  1: adult_beetle
+  2: egg_cluster
