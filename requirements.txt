@@ -9,7 +9,7 @@ torchvision
 timm
 pillow
 opencv-python-headless==4.11.0.86
-efficient-kan
+efficient-kan @ git+https://github.com/Blealtan/efficient-kan.git
 
 # UAV / MAVSDK
 mavsdk
