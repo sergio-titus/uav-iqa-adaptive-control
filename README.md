@@ -1,4 +1,4 @@
-# Perception-Driven UAV Control for Image-Quality-Aware Agricultural Monitoring Using DDQN and PPO
+# Perception-Driven UAV Control for Image-Quality-Aware Agricultural Monitoring Using Reinforcement Learning
 
 This repository contains the implementation accompanying the research study:
 
