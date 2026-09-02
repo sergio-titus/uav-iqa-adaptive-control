@@ -1,12 +1,29 @@
 #!/usr/bin/env python3
 
 import argparse
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import rclpy
 import torch
+import yaml
+
+
+# ============================================================
+# PROJECT ROOT
+# ============================================================
+
+ROOT = Path(__file__).resolve().parents[1]
+
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+# ============================================================
+# PROJECT IMPORTS
+# ============================================================
 
 from controllers.fixed_altitude import FixedAltitudeController
 from controllers.pid_controller import PIDQualityController
@@ -16,10 +33,37 @@ from evaluation.flight_logger import FlightLogger
 from rl.reward import compute_reward
 from rl.train_ddqn import QNetwork
 from rl.train_ppo import ActorCritic
-from rl.uav_lar_iqa_env import UAVLARIQAEnv
+from rl.uav_iqa_env import UAVIQAEnv
 
 
-ROOT = Path(__file__).resolve().parents[1]
+# ============================================================
+# CONTROL CONFIG
+# ============================================================
+
+CONTROL_CONFIG = (
+    ROOT
+    / "configs"
+    / "control.yaml"
+)
+
+
+def load_control_config():
+
+    if not CONTROL_CONFIG.exists():
+
+        raise FileNotFoundError(
+            f"Control config not found: "
+            f"{CONTROL_CONFIG}"
+        )
+
+    with open(
+        CONTROL_CONFIG,
+        "r",
+    ) as f:
+
+        cfg = yaml.safe_load(f)
+
+    return cfg
 
 
 # ============================================================
@@ -30,6 +74,7 @@ def wait_for_quality(
     env,
     timeout_s=60.0,
 ):
+
     print(
         "[EVAL] waiting for fresh LAR-IQA..."
     )
@@ -39,13 +84,13 @@ def wait_for_quality(
         + float(timeout_s)
     )
 
-    while time.monotonic() < deadline:
+    while (
+        time.monotonic()
+        < deadline
+    ):
 
-        rclpy.spin_once(
-            env,
-            timeout_sec=0.1,
-        )
-
+        # Environment already has a continuous ROS executor.
+        # We simply wait for the asynchronous IQA subscriber.
         if (
             env.quality is not None
             and env.quality_is_fresh()
@@ -57,6 +102,10 @@ def wait_for_quality(
             )
 
             return
+
+        time.sleep(
+            0.10
+        )
 
     raise RuntimeError(
         "No fresh LAR-IQA score received."
@@ -76,7 +125,7 @@ def load_ddqn(
 
     checkpoint = Path(
         checkpoint
-    )
+    ).expanduser().resolve()
 
     if not checkpoint.exists():
 
@@ -95,10 +144,17 @@ def load_ddqn(
     ).to(device)
 
     model.load_state_dict(
-        data["policy_state_dict"]
+        data[
+            "policy_state_dict"
+        ]
     )
 
     model.eval()
+
+    print(
+        "[DDQN] loaded:",
+        checkpoint,
+    )
 
     return model
 
@@ -116,7 +172,7 @@ def load_ppo(
 
     checkpoint = Path(
         checkpoint
-    )
+    ).expanduser().resolve()
 
     if not checkpoint.exists():
 
@@ -135,10 +191,17 @@ def load_ppo(
     ).to(device)
 
     model.load_state_dict(
-        data["policy_state_dict"]
+        data[
+            "policy_state_dict"
+        ]
     )
 
     model.eval()
+
+    print(
+        "[PPO] loaded:",
+        checkpoint,
+    )
 
     return model
 
@@ -160,9 +223,10 @@ def calculate_common_reward(
             - env.min_alt
         )
         /
-        (
+        max(
             env.max_alt
-            - env.min_alt
+            - env.min_alt,
+            1e-6,
         )
     )
 
@@ -180,9 +244,10 @@ def calculate_common_reward(
             - env.min_speed
         )
         /
-        (
+        max(
             env.max_speed
-            - env.min_speed
+            - env.min_speed,
+            1e-6,
         )
     )
 
@@ -223,7 +288,7 @@ def calculate_common_reward(
         + speed_change
     ) / 2.0
 
-    return compute_reward(
+    reward = compute_reward(
         quality=quality,
 
         quality_target=(
@@ -263,6 +328,10 @@ def calculate_common_reward(
         ),
     )
 
+    return float(
+        reward
+    )
+
 
 # ============================================================
 # BUILD LOG INFO
@@ -282,7 +351,9 @@ def build_info(
         else env.quality_target
     )
 
-    nav = env.route.command(
+    # Logging must never advance the physical route.
+    # route.command() is reserved for the navigation heartbeat.
+    nav = env.route.status(
         env.north_m,
         env.east_m,
     )
@@ -354,35 +425,43 @@ def build_info(
 
         "route_index":
             int(
-                nav["route_index"]
+                nav[
+                    "route_index"
+                ]
             ),
 
         "route_direction":
             int(
-                nav["route_direction"]
+                nav[
+                    "route_direction"
+                ]
             ),
 
         "turnaround_count":
             int(
-                nav["turnaround_count"]
+                nav[
+                    "turnaround_count"
+                ]
             ),
 
         "distance_to_waypoint_m":
             float(
-                nav["distance_m"]
+                nav[
+                    "distance_m"
+                ]
             ),
     }
 
 
 # ============================================================
-# MAIN EVALUATION
+# MAIN
 # ============================================================
 
 def main():
 
     parser = argparse.ArgumentParser(
         description=(
-            "Common 50-step evaluation for "
+            "Unified controller evaluation for "
             "Fixed, PID, DDQN and PPO."
         )
     )
@@ -449,12 +528,44 @@ def main():
         )
 
     # ========================================================
+    # LOAD CONTROL CONFIG
+    # ========================================================
+
+    control_cfg = (
+        load_control_config()
+    )
+
+    pid_cfg = (
+        control_cfg[
+            "pid"
+        ]
+    )
+
+    # ========================================================
     # ROS + ENVIRONMENT
     # ========================================================
 
     rclpy.init()
 
-    env = UAVLARIQAEnv()
+    env = UAVIQAEnv()
+
+    # ========================================================
+    # FINAL EVALUATION INITIAL CONDITIONS
+    # ========================================================
+    #
+    # Training starts at 15 m / 4 m/s.
+    # Final controller evaluation intentionally starts all
+    # controllers from the same 25 m / 4 m/s condition.
+    #
+    # Keep this override local to evaluation so that the
+    # frozen RL training configuration is not modified.
+    # ========================================================
+
+    evaluation_start_alt = 25.0
+    evaluation_start_speed = 4.0
+
+    env.start_alt = evaluation_start_alt
+    env.start_speed = evaluation_start_speed
 
     # ========================================================
     # OUTPUT
@@ -474,9 +585,18 @@ def main():
 
     else:
 
-        output_path = Path(
-            args.output
+        output_path = (
+            Path(
+                args.output
+            )
+            .expanduser()
+            .resolve()
         )
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
     logger = FlightLogger(
         controller=args.controller,
@@ -484,20 +604,33 @@ def main():
     )
 
     # ========================================================
-    # CONTROLLER
+    # CONTROLLER / POLICY
     # ========================================================
 
     controller = None
     policy = None
 
+    # --------------------------------------------------------
+    # FIXED
+    # --------------------------------------------------------
+
     if args.controller == "fixed":
 
         controller = (
             FixedAltitudeController(
-                altitude_m=25.0,
-                speed_mps=4.0,
+                altitude_m=(
+                    env.start_alt
+                ),
+
+                speed_mps=(
+                    env.start_speed
+                ),
             )
         )
+
+    # --------------------------------------------------------
+    # PID
+    # --------------------------------------------------------
 
     elif args.controller == "pid":
 
@@ -507,9 +640,23 @@ def main():
                     env.quality_target
                 ),
 
-                kp=8.0,
-                ki=0.0,
-                kd=1.0,
+                kp=float(
+                    pid_cfg[
+                        "kp"
+                    ]
+                ),
+
+                ki=float(
+                    pid_cfg[
+                        "ki"
+                    ]
+                ),
+
+                kd=float(
+                    pid_cfg[
+                        "kd"
+                    ]
+                ),
 
                 min_altitude_m=(
                     env.min_alt
@@ -527,11 +674,30 @@ def main():
                     env.max_speed
                 ),
 
-                altitude_step_limit_m=2.0,
+                # EXACT SAME CONTROL AUTHORITY
+                # AS DDQN / PPO
+                altitude_step_limit_m=(
+                    env.alt_step
+                ),
 
-                integral_limit=0.20,
+                speed_step_limit_mps=(
+                    env.speed_step
+                ),
+
+                integral_limit=float(
+                    pid_cfg.get(
+                        "integral_limit",
+                        0.20,
+                    )
+                ),
+
+                output_limit=1.0,
             )
         )
+
+    # --------------------------------------------------------
+    # DDQN
+    # --------------------------------------------------------
 
     elif args.controller == "ddqn":
 
@@ -548,6 +714,10 @@ def main():
             env.n_actions,
             device,
         )
+
+    # --------------------------------------------------------
+    # PPO
+    # --------------------------------------------------------
 
     elif args.controller == "ppo":
 
@@ -571,38 +741,119 @@ def main():
 
     print()
     print(
-        "========================================"
+        "=" * 60
     )
+
     print(
-        " CONTROLLER EVALUATION"
+        " FINAL CONTROLLER EVALUATION"
     )
+
     print(
-        "========================================"
+        "=" * 60
     )
+
     print(
-        f"Controller : "
+        f"Controller     : "
         f"{args.controller.upper()}"
     )
+
     print(
-        f"Episodes   : {args.episodes}"
+        f"Episodes       : "
+        f"{args.episodes}"
     )
+
     print(
-        f"Steps/ep   : {args.steps}"
+        f"Steps/episode  : "
+        f"{args.steps}"
     )
+
     print(
-        f"Q target   : "
+        f"Q target       : "
         f"{env.quality_target}"
     )
+
     print(
-        f"Output     : "
+        f"Altitude       : "
+        f"{env.min_alt:.0f}-"
+        f"{env.max_alt:.0f} m"
+    )
+
+    print(
+        f"Speed          : "
+        f"{env.min_speed:.0f}-"
+        f"{env.max_speed:.0f} m/s"
+    )
+
+    print(
+        f"Initial state  : "
+        f"{env.start_alt:.1f} m / "
+        f"{env.start_speed:.1f} m/s"
+    )
+
+    print(
+        f"Altitude step  : "
+        f"{env.alt_step:.1f} m"
+    )
+
+    print(
+        f"Speed step     : "
+        f"{env.speed_step:.1f} m/s"
+    )
+
+    print(
+        f"Device         : "
+        f"{device}"
+    )
+
+    print(
+        f"Output         : "
         f"{output_path}"
     )
+
     print(
-        "Route      : continuous ping-pong"
+        "Route          : "
+        "continuous bidirectional QGC mission"
     )
+
+    if (
+        args.controller
+        == "pid"
+    ):
+
+        print(
+            f"PID gains      : "
+            f"Kp={pid_cfg['kp']} | "
+            f"Ki={pid_cfg['ki']} | "
+            f"Kd={pid_cfg['kd']}"
+        )
+
+        print(
+            f"Integral limit : "
+            f"{pid_cfg.get('integral_limit', 0.20)}"
+        )
+
+    if (
+        args.controller
+        in {
+            "ddqn",
+            "ppo",
+        }
+    ):
+
+        print(
+            f"Checkpoint     : "
+            f"{Path(args.checkpoint).expanduser().resolve()}"
+        )
+
+        print(
+            "Policy mode    : "
+            "deterministic"
+        )
+
     print(
-        "========================================"
+        "=" * 60
     )
+
     print()
 
     # ========================================================
@@ -611,15 +862,32 @@ def main():
 
     env.start_flight()
 
+    # Explicitly restore the common evaluation
+    # starting supervisory command.
+    env.commanded_altitude_m = (
+        env.start_alt
+    )
+
+    env.commanded_speed_mps = (
+        env.start_speed
+    )
+
     wait_for_quality(
         env
     )
 
-    if controller is not None:
+    if (
+        controller is not None
+        and hasattr(
+            controller,
+            "reset",
+        )
+    ):
 
         controller.reset()
 
     last_quality_time = None
+
     last_pid_update = (
         time.monotonic()
     )
@@ -631,7 +899,9 @@ def main():
     try:
 
         for episode in range(
-            int(args.episodes)
+            int(
+                args.episodes
+            )
         ):
 
             print()
@@ -641,11 +911,20 @@ def main():
                 f"{args.episodes} ====="
             )
 
+            # -----------------------------------------------
             # Episode boundary only.
+            #
+            # The world / route remain continuous.
+            # Environment conditions naturally vary during
+            # the same mission.
+            # -----------------------------------------------
+
             obs = env.reset()
 
             for step in range(
-                int(args.steps)
+                int(
+                    args.steps
+                )
             ):
 
                 previous_altitude_command = (
@@ -659,10 +938,13 @@ def main():
                 action = None
 
                 # ============================================
-                # FIXED
+                # FIXED BASELINE
                 # ============================================
 
-                if args.controller == "fixed":
+                if (
+                    args.controller
+                    == "fixed"
+                ):
 
                     q = (
                         env.quality
@@ -670,15 +952,22 @@ def main():
                         else env.quality_target
                     )
 
-                    command = controller.update(
-                        quality=q,
-                        altitude_m=(
-                            env.altitude_m
-                        ),
-                        speed_mps=(
-                            env.ground_speed_mps
-                        ),
-                        dt=env.step_dt,
+                    command = (
+                        controller.update(
+                            quality=q,
+
+                            altitude_m=(
+                                env.altitude_m
+                            ),
+
+                            speed_mps=(
+                                env.ground_speed_mps
+                            ),
+
+                            dt=(
+                                env.step_dt
+                            ),
+                        )
                     )
 
                     env.commanded_altitude_m = (
@@ -697,15 +986,11 @@ def main():
                         env.step_dt
                     )
 
-                    rclpy.spin_once(
-                        env,
-                        timeout_sec=0.0,
-                    )
-
                     reward = (
                         calculate_common_reward(
                             env,
                             q,
+
                             previous_altitude_command,
                             previous_speed_command,
                         )
@@ -719,12 +1004,10 @@ def main():
                 # PID
                 # ============================================
 
-                elif args.controller == "pid":
-
-                    rclpy.spin_once(
-                        env,
-                        timeout_sec=0.0,
-                    )
+                elif (
+                    args.controller
+                    == "pid"
+                ):
 
                     q = (
                         env.quality
@@ -784,7 +1067,10 @@ def main():
                             ]
                         )
 
-                        last_pid_update = now
+                        last_pid_update = (
+                            now
+                        )
+
                         last_quality_time = (
                             env.quality_time
                         )
@@ -793,15 +1079,11 @@ def main():
                         env.step_dt
                     )
 
-                    rclpy.spin_once(
-                        env,
-                        timeout_sec=0.0,
-                    )
-
                     reward = (
                         calculate_common_reward(
                             env,
                             q,
+
                             previous_altitude_command,
                             previous_speed_command,
                         )
@@ -815,7 +1097,10 @@ def main():
                 # DDQN
                 # ============================================
 
-                elif args.controller == "ddqn":
+                elif (
+                    args.controller
+                    == "ddqn"
+                ):
 
                     obs_tensor = (
                         torch.tensor(
@@ -828,10 +1113,14 @@ def main():
 
                     with torch.no_grad():
 
-                        q_values = policy(
-                            obs_tensor
+                        q_values = (
+                            policy(
+                                obs_tensor
+                            )
                         )
 
+                        # Deterministic greedy evaluation.
+                        # Equivalent to epsilon = 0.
                         action = int(
                             torch.argmax(
                                 q_values,
@@ -852,7 +1141,10 @@ def main():
                 # PPO
                 # ============================================
 
-                elif args.controller == "ppo":
+                elif (
+                    args.controller
+                    == "ppo"
+                ):
 
                     obs_tensor = (
                         torch.tensor(
@@ -865,11 +1157,13 @@ def main():
 
                     with torch.no_grad():
 
-                        logits, _ = policy(
-                            obs_tensor
+                        logits, _ = (
+                            policy(
+                                obs_tensor
+                            )
                         )
 
-                        # Deterministic evaluation.
+                        # Deterministic PPO evaluation.
                         action = int(
                             torch.argmax(
                                 logits,
@@ -907,7 +1201,9 @@ def main():
                     f"step={step:02d} | "
                     f"Q={info['quality']:.4f} | "
                     f"h={info['altitude_m']:.1f}m | "
+                    f"hcmd={info['commanded_altitude_m']:.1f}m | "
                     f"v={info['ground_speed_mps']:.1f}m/s | "
+                    f"vcmd={info['commanded_speed_mps']:.1f}m/s | "
                     f"R={reward:.3f} | "
                     f"route={info['route_index']} | "
                     f"dir={info['route_direction']:+d}"
@@ -915,8 +1211,9 @@ def main():
 
     except KeyboardInterrupt:
 
+        print()
         print(
-            "\n[EVAL] interrupted."
+            "[EVAL] interrupted."
         )
 
     finally:
@@ -926,6 +1223,7 @@ def main():
         env.destroy_node()
 
         if rclpy.ok():
+
             rclpy.shutdown()
 
     print()

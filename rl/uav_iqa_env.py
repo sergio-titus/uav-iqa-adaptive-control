@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import rclpy
+from rclpy.executors import MultiThreadedExecutor
 import yaml
 
 from rclpy.node import Node
@@ -89,7 +90,7 @@ def north_east_offset_m(
 # UAV RL ENVIRONMENT
 # ============================================================
 
-class UAVLARIQAEnv(Node):
+class UAVIQAEnv(Node):
     """
     Shared UAV environment for DDQN and PPO.
 
@@ -143,7 +144,7 @@ class UAVLARIQAEnv(Node):
     ):
 
         super().__init__(
-            "uav_lar_iqa_env"
+            "uav_iqa_env"
         )
 
         # ====================================================
@@ -294,7 +295,7 @@ class UAVLARIQAEnv(Node):
         if self.n_actions != 9:
 
             raise ValueError(
-                "UAVLARIQAEnv requires "
+                "UAVIQAEnv requires "
                 "exactly 9 actions."
             )
 
@@ -322,7 +323,7 @@ class UAVLARIQAEnv(Node):
         self.efficient_quality_upper = float(
             quality_cfg.get(
                 "efficient_upper",
-                0.70,
+                0.55,
             )
         )
 
@@ -423,6 +424,11 @@ class UAVLARIQAEnv(Node):
 
         self._drone = None
 
+        # Long-lived MAVSDK asyncio tasks owned by this
+        # environment instance.
+        self._telemetry_tasks = []
+        self._navigation_heartbeat_task = None
+
         # ====================================================
         # ROS SUBSCRIBERS
         # ====================================================
@@ -446,6 +452,39 @@ class UAVLARIQAEnv(Node):
             self.wind_burst_topic,
             self._wind_burst_callback,
             10,
+        )
+
+        # ====================================================
+        # CONTINUOUS ROS EXECUTOR
+        # ====================================================
+        #
+        # ROS subscriptions must continue to be processed even
+        # while the environment is waiting for MAVSDK and IQA,
+        # or the next high-level control step.
+        #
+        # In particular, evaluation waits for the first fresh
+        # IQA score before env.step() is called. Therefore
+        # relying on spin_once() inside step() is insufficient.
+        # ====================================================
+
+        self._ros_executor = MultiThreadedExecutor(
+            num_threads=2
+        )
+
+        self._ros_executor.add_node(
+            self
+        )
+
+        self._ros_executor_thread = threading.Thread(
+            target=self._ros_executor.spin,
+            daemon=True,
+            name="uav_iqa_ros_executor",
+        )
+
+        self._ros_executor_thread.start()
+
+        print(
+            "[ROS] continuous executor started"
         )
 
         # ====================================================
@@ -505,7 +544,7 @@ class UAVLARIQAEnv(Node):
         )
 
         print(
-            " UAV LAR-IQA ENVIRONMENT"
+            " UAV ADAPTIVE IQA ENVIRONMENT"
         )
 
         print(
@@ -639,23 +678,24 @@ class UAVLARIQAEnv(Node):
 
                 break
 
-        # Start telemetry streams.
+        # Start telemetry streams and retain their task
+        # handles so they can be cancelled cleanly before
+        # shutting down the MAVSDK asyncio loop.
 
-        self._loop.create_task(
-            self._telemetry_ned_task()
-        )
-
-        self._loop.create_task(
-            self._global_position_task()
-        )
-
-        self._loop.create_task(
-            self._armed_task()
-        )
-
-        self._loop.create_task(
-            self._in_air_task()
-        )
+        self._telemetry_tasks = [
+            self._loop.create_task(
+                self._telemetry_ned_task()
+            ),
+            self._loop.create_task(
+                self._global_position_task()
+            ),
+            self._loop.create_task(
+                self._armed_task()
+            ),
+            self._loop.create_task(
+                self._in_air_task()
+            ),
+        ]
 
         # Give PX4 telemetry enough time to initialize.
 
@@ -687,21 +727,83 @@ class UAVLARIQAEnv(Node):
                 "not connected."
             )
 
-        # ----------------------------------------------------
-        # ARM + TAKEOFF
-        # ----------------------------------------------------
+        # ====================================================
+        # INITIAL OPERATING STATE / AIRBORNE RESUME
+        # ====================================================
+        #
+        # A new training seed may begin while the UAV is still
+        # airborne from the previous seed.
+        #
+        # In that case PX4 may have fallen back to HOLD after
+        # the previous Offboard heartbeat stopped.
+        #
+        # We must NOT call takeoff again and we must NOT wait
+        # for the survey altitude before restarting Offboard,
+        # because HOLD itself will not move the vehicle toward
+        # the requested altitude.
+        #
+        # Correct sequence:
+        #
+        #   ground:
+        #       arm -> takeoff -> Offboard -> survey altitude
+        #
+        #   already airborne:
+        #       Offboard immediately -> survey altitude
+        #
+        # ====================================================
 
-        if not self.armed:
+        already_airborne = (
+            bool(
+                getattr(
+                    self,
+                    "in_air",
+                    False,
+                )
+            )
+            or
+            self.altitude_m > 2.0
+        )
+
+        # Every new training process starts from the same
+        # requested survey operating point.
+
+        self.commanded_altitude_m = float(
+            self.start_alt
+        )
+
+        self.commanded_speed_mps = float(
+            self.start_speed
+        )
+
+        self.previous_commanded_altitude_m = (
+            self.commanded_altitude_m
+        )
+
+        self.previous_commanded_speed_mps = (
+            self.commanded_speed_mps
+        )
+
+        # ====================================================
+        # GROUND START
+        # ====================================================
+
+        if not already_airborne:
 
             print(
-                "[PX4] arming..."
+                "[PX4] vehicle is on ground"
             )
 
-            await (
-                self._drone
-                .action
-                .arm()
-            )
+            if not self.armed:
+
+                print(
+                    "[PX4] arming..."
+                )
+
+                await (
+                    self._drone
+                    .action
+                    .arm()
+                )
 
             await (
                 self._drone
@@ -722,72 +824,69 @@ class UAVLARIQAEnv(Node):
                 .takeoff()
             )
 
-        # ----------------------------------------------------
-        # WAIT UNTIL SAFELY AIRBORNE
-        # ----------------------------------------------------
+            # Wait only until safely airborne.
+            #
+            # We intentionally do NOT wait for the complete
+            # survey altitude here. Offboard will perform the
+            # final altitude tracking below.
 
-        takeoff_ready_alt = min(
-            5.0,
-            max(
-                2.5,
-                self.start_alt * 0.20,
-            ),
-        )
+            airborne_deadline = (
+                time.monotonic()
+                + 45.0
+            )
 
-        deadline = (
-            time.monotonic()
-            + 45.0
-        )
-
-        while (
-            time.monotonic()
-            < deadline
-        ):
-
-            if (
-                self.altitude_m
-                >= takeoff_ready_alt
+            while (
+                time.monotonic()
+                < airborne_deadline
             ):
-                break
+
+                if self.altitude_m >= 2.5:
+                    break
+
+                print(
+                    f"[PX4] becoming airborne: "
+                    f"{self.altitude_m:.1f} m",
+                    end="\r",
+                    flush=True,
+                )
+
+                await asyncio.sleep(
+                    0.5
+                )
+
+            print()
+
+            if self.altitude_m < 2.0:
+
+                raise RuntimeError(
+                    "Vehicle did not become "
+                    "safely airborne."
+                )
+
+        # ====================================================
+        # AIRBORNE RESUME
+        # ====================================================
+
+        else:
 
             print(
-                f"[PX4] climbing: "
-                f"{self.altitude_m:.1f} / "
-                f"{takeoff_ready_alt:.1f} m",
-                end="\r",
-                flush=True,
+                f"[PX4] vehicle already airborne "
+                f"at {self.altitude_m:.1f} m"
             )
 
-            await asyncio.sleep(
-                0.5
+            print(
+                "[PX4] skipping arm/takeoff and "
+                "resuming Offboard control"
             )
 
-        print()
-
-        if self.altitude_m < 2.0:
-
-            raise RuntimeError(
-                "Vehicle did not become "
-                "safely airborne before "
-                "Offboard startup."
-            )
-
-        print(
-            f"[PX4] airborne at "
-            f"{self.altitude_m:.1f} m"
-        )
-
-        # ----------------------------------------------------
-        # PRIME OFFBOARD
-        # ----------------------------------------------------
+        # ====================================================
+        # PRIME OFFBOARD SETPOINTS
+        # ====================================================
 
         print(
             "[PX4] priming "
             "Offboard setpoints..."
         )
-
-        # PX4 requires valid setpoints before Offboard mode
-        # can be activated.
 
         for _ in range(20):
 
@@ -799,9 +898,9 @@ class UAVLARIQAEnv(Node):
                 0.1
             )
 
-        # ----------------------------------------------------
-        # START OFFBOARD
-        # ----------------------------------------------------
+        # ====================================================
+        # START / RESUME OFFBOARD
+        # ====================================================
 
         print(
             "[PX4] starting Offboard..."
@@ -824,11 +923,25 @@ class UAVLARIQAEnv(Node):
 
         self.offboard_started = True
 
-        # Start continuous navigation heartbeat.
+        # Start exactly one continuous navigation heartbeat
+        # for this environment instance.
 
-        self._loop.create_task(
-            self._navigation_heartbeat()
+        heartbeat_task = getattr(
+            self,
+            "_navigation_heartbeat_task",
+            None,
         )
+
+        if (
+            heartbeat_task is None
+            or heartbeat_task.done()
+        ):
+
+            self._navigation_heartbeat_task = (
+                self._loop.create_task(
+                    self._navigation_heartbeat()
+                )
+            )
 
         print(
             f"[PX4] Offboard ready | "
@@ -836,6 +949,77 @@ class UAVLARIQAEnv(Node):
             f"{self.commanded_altitude_m:.1f} m | "
             f"target speed="
             f"{self.commanded_speed_mps:.1f} m/s"
+        )
+
+        # ====================================================
+        # ADJUST TO INITIAL SURVEY ALTITUDE
+        # ====================================================
+        #
+        # This happens AFTER Offboard has started.
+        #
+        # Therefore an airborne vehicle in HOLD can now
+        # actually move from its current altitude to start_alt.
+        # ====================================================
+
+        takeoff_tolerance_m = 1.0
+
+        altitude_deadline = (
+            time.monotonic()
+            + 60.0
+        )
+
+        while (
+            time.monotonic()
+            < altitude_deadline
+        ):
+
+            altitude_error = abs(
+                self.altitude_m
+                - self.start_alt
+            )
+
+            if (
+                altitude_error
+                <= takeoff_tolerance_m
+            ):
+                break
+
+            print(
+                f"[PX4] adjusting altitude: "
+                f"{self.altitude_m:.1f} / "
+                f"{self.start_alt:.1f} m",
+                end="\r",
+                flush=True,
+            )
+
+            await asyncio.sleep(
+                0.5
+            )
+
+        print()
+
+        altitude_error = abs(
+            self.altitude_m
+            - self.start_alt
+        )
+
+        if (
+            altitude_error
+            > takeoff_tolerance_m
+        ):
+
+            raise RuntimeError(
+                "Vehicle could not reach "
+                "initial survey altitude after "
+                "Offboard was started. "
+                f"Current={self.altitude_m:.1f} m, "
+                f"target={self.start_alt:.1f} m."
+            )
+
+        print(
+            f"[PX4] initial altitude reached: "
+            f"{self.altitude_m:.1f} m "
+            f"(target={self.start_alt:.1f} m)"
         )
 
     # ========================================================
@@ -1414,7 +1598,7 @@ class UAVLARIQAEnv(Node):
         else:
 
             nav = (
-                self.route.command(
+                self.route.status(
                     self.north_m,
                     self.east_m,
                 )
@@ -1575,6 +1759,14 @@ class UAVLARIQAEnv(Node):
         )
 
         # ----------------------------------------------------
+        # QUALITY TIMESTAMP BEFORE ACTION
+        # ----------------------------------------------------
+
+        quality_time_before_action = (
+            self.quality_time
+        )
+
+        # ----------------------------------------------------
         # APPLY RL ACTION
         # ----------------------------------------------------
 
@@ -1590,12 +1782,54 @@ class UAVLARIQAEnv(Node):
             self.step_dt
         )
 
-        # Process latest ROS callbacks.
+        # ----------------------------------------------------
+        # WAIT FOR A NEW IQA MEASUREMENT
+        # ----------------------------------------------------
+        #
+        # The reward for action_t should use a quality score
+        # received after the action has had time to affect the
+        # UAV physical state and resulting camera image.
+        #
+        # We therefore require the quality timestamp to be newer
+        # than the timestamp observed before the action.
+        #
+        # If no newer score arrives before the timeout, execution
+        # continues using the latest available score so training
+        # cannot deadlock permanently.
+        # ----------------------------------------------------
 
-        rclpy.spin_once(
-            self,
-            timeout_sec=0.0,
+        fresh_quality_deadline = (
+            time.monotonic()
+            + self.quality_max_age_s
         )
+
+        while (
+            time.monotonic()
+            < fresh_quality_deadline
+        ):
+
+            new_quality_received = (
+                self.quality_time is not None
+                and
+                (
+                    quality_time_before_action
+                    is None
+                    or
+                    self.quality_time
+                    > quality_time_before_action
+                )
+            )
+
+            if (
+                new_quality_received
+                and
+                self.quality_is_fresh()
+            ):
+                break
+
+            time.sleep(
+                0.05
+            )
 
         # ----------------------------------------------------
         # OBSERVATION AFTER ACTION
@@ -1695,7 +1929,7 @@ class UAVLARIQAEnv(Node):
         #   altitude -> greater area coverage
         #   speed    -> shorter mission duration
         #
-        # However, quality below 0.65 receives a strong penalty.
+        # However, quality below the configured target receives a strong penalty.
         #
         # There is NO explicit rule connecting Q to an action.
         # ----------------------------------------------------
@@ -1865,7 +2099,7 @@ class UAVLARIQAEnv(Node):
         if self.route is not None:
 
             nav = (
-                self.route.command(
+                self.route.status(
                     self.north_m,
                     self.east_m,
                 )
@@ -1916,6 +2150,235 @@ class UAVLARIQAEnv(Node):
         )
 
 
+
+    # ========================================================
+    # CLEAN MAVSDK TASK SHUTDOWN
+    # ========================================================
+
+    async def _shutdown_mavsdk_tasks(
+        self,
+    ):
+        """
+        Cancel this environment's long-lived MAVSDK tasks.
+
+        Do not land, disarm, or intentionally stop Offboard.
+        The vehicle may remain airborne for the next training
+        process to reconnect and resume control.
+        """
+
+        tasks = []
+
+        heartbeat = getattr(
+            self,
+            "_navigation_heartbeat_task",
+            None,
+        )
+
+        if (
+            heartbeat is not None
+            and not heartbeat.done()
+        ):
+            tasks.append(
+                heartbeat
+            )
+
+        for task in getattr(
+            self,
+            "_telemetry_tasks",
+            [],
+        ):
+            if (
+                task is not None
+                and not task.done()
+            ):
+                tasks.append(
+                    task
+                )
+
+        if not tasks:
+            return
+
+        print(
+            f"[MAVSDK] cancelling "
+            f"{len(tasks)} async task(s)..."
+        )
+
+        for task in tasks:
+            task.cancel()
+
+        await asyncio.gather(
+            *tasks,
+            return_exceptions=True,
+        )
+
+        self._telemetry_tasks = []
+        self._navigation_heartbeat_task = None
+
+        print(
+            "[MAVSDK] async tasks stopped"
+        )
+
+    # ========================================================
+    # CLEAN SHUTDOWN
+    # ========================================================
+
+    def destroy_node(
+        self,
+    ):
+
+        print(
+            "[ROS] stopping continuous executor..."
+        )
+
+        # ----------------------------------------------------
+        # Stop ROS executor
+        # ----------------------------------------------------
+
+        try:
+
+            if hasattr(
+                self,
+                "_ros_executor",
+            ):
+
+                self._ros_executor.shutdown(
+                    timeout_sec=2.0,
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[ROS] executor shutdown warning: "
+                f"{exc}"
+            )
+
+        # ----------------------------------------------------
+        # Join ROS executor thread
+        # ----------------------------------------------------
+
+        try:
+
+            if (
+                hasattr(
+                    self,
+                    "_ros_executor_thread",
+                )
+                and
+                self._ros_executor_thread.is_alive()
+            ):
+
+                self._ros_executor_thread.join(
+                    timeout=2.0
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[ROS] executor thread warning: "
+                f"{exc}"
+            )
+
+        # ----------------------------------------------------
+        # Cancel MAVSDK tasks cleanly
+        # ----------------------------------------------------
+
+        try:
+
+            if (
+                hasattr(
+                    self,
+                    "_loop",
+                )
+                and
+                self._loop.is_running()
+            ):
+
+                future = (
+                    asyncio.run_coroutine_threadsafe(
+                        self._shutdown_mavsdk_tasks(),
+                        self._loop,
+                    )
+                )
+
+                future.result(
+                    timeout=5.0
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[MAVSDK] task cleanup warning: "
+                f"{exc}"
+            )
+
+        # ----------------------------------------------------
+        # Stop MAVSDK asyncio loop
+        # ----------------------------------------------------
+
+        try:
+
+            if (
+                hasattr(
+                    self,
+                    "_loop",
+                )
+                and
+                self._loop.is_running()
+            ):
+
+                self._loop.call_soon_threadsafe(
+                    self._loop.stop
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[MAVSDK] async loop stop warning: "
+                f"{exc}"
+            )
+
+        # ----------------------------------------------------
+        # Join MAVSDK loop thread
+        # ----------------------------------------------------
+
+        try:
+
+            if (
+                hasattr(
+                    self,
+                    "_loop_thread",
+                )
+                and
+                self._loop_thread.is_alive()
+            ):
+
+                self._loop_thread.join(
+                    timeout=2.0
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[MAVSDK] loop thread warning: "
+                f"{exc}"
+            )
+
+        # ----------------------------------------------------
+        # Base ROS node cleanup
+        # ----------------------------------------------------
+
+        try:
+
+            super().destroy_node()
+
+        except Exception as exc:
+
+            print(
+                f"[ROS] node destroy warning: "
+                f"{exc}"
+            )
+
+
 # ============================================================
 # STANDALONE TEST
 # ============================================================
@@ -1924,7 +2387,7 @@ if __name__ == "__main__":
 
     rclpy.init()
 
-    env = UAVLARIQAEnv()
+    env = UAVIQAEnv()
 
     print(
         "Environment initialized."

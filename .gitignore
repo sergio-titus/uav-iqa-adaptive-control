@@ -120,3 +120,106 @@ wandb/
 _backup_*/
 *_backup_*
 *_before_*
+
+# ============================================================
+# Local development / backups
+# ============================================================
+backup_*/
+*.bak_*
+*_corrupted_*.py
+*.before_line_tracking
+*_pre_final_cleanup_*.yaml
+
+# Accidental shell-generated files
+=target=*
+=.67=*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ROS
+build/
+install/
+log/
+
+# Models / checkpoints
+*.pt
+*.pth
+*.ckpt
+
+# Training runs
+rl/runs/
+
+# Temporary / intermediate evaluation data
+evaluation/degradation/benchmark_inputs/
+evaluation/degradation/final_results_backup/
+evaluation/iqa_test_images/
+evaluation/pid_tuning/
+evaluation/quality_surface/
+
+# Large downstream input images
+evaluation/downstream_final/inputs/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Development artifacts
+backup_*/
+github_public_backup_*/
+*_before_*.py
+*_corrupted_*.py
+*.bak_*
+*.before_line_tracking
+
+# Experiment outputs
+**/results/
+**/figures/
+**/visual_samples/
+**/inputs/
+**/csv/
+rl/runs/
+
+# Resume checkpoints
+**/resume_*.pth
+**/last_policy.pth
+
+# Temporary analysis/debug scripts
+evaluation/check_ppo_*.py
+evaluation/plot_*.py
+evaluation/summarize_*.py
+evaluation/test_*.py
+
+# Python
+**/__pycache__/
+*.pyc
+
+# Legacy local implementation names retained for development only
+iqa/lar_iqa_ros_node.py
+iqa/lar_iqa_scorer.py
+rl/uav_lar_iqa_env.py
+scripts/run_lar_iqa.sh
+evaluation/degradation/analyze_quality_task_relation.py
+
+# Legacy/debug evaluation files retained locally
+evaluation/run_heldout_mission.py
+evaluation/summarize_controller_results.py
+evaluation/plot_controller_comparison.py
+scripts/test_fixed_controller.py
+scripts/test_pid_controller.py
+scripts/test_quality_feedback.py
+iqa/test_lar_iqa_ros.py
+evaluation/degradation/score_lar_iqa.py
+
+# Timestamped development copies
+*_before_*.py
+*_before_*.sh
+*_before_*.yaml
+
+# Local diagnostic simulation world
+world/farm_diagnostic_empty.world

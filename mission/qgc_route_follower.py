@@ -410,7 +410,59 @@ class QGCRouteFollower:
         return self.waypoints[
             self.route_index
         ]
+    # ========================================================
+    # READ-ONLY ROUTE STATUS
+    # ========================================================
 
+    def status(
+        self,
+        north_m,
+        east_m,
+    ):
+        """
+        Return current route state without advancing or
+        modifying the route follower.
+
+        Use this method for RL observations, logging and
+        diagnostics.
+
+        Only command() should advance route state.
+        """
+
+        north_m = float(north_m)
+        east_m = float(east_m)
+
+        target = self.current_waypoint()
+
+        distance = distance_2d(
+            north_m,
+            east_m,
+            float(target["north_m"]),
+            float(target["east_m"]),
+        )
+
+        return {
+            "route_index":
+                int(self.route_index),
+
+            "route_direction":
+                int(self.direction),
+
+            "turnaround_count":
+                int(self.turnaround_count),
+
+            "route_complete":
+                bool(self.completed),
+
+            "distance_m":
+                float(distance),
+
+            "target_north_m":
+                float(target["north_m"]),
+
+            "target_east_m":
+                float(target["east_m"]),
+        }
     # ========================================================
     # ROUTE COMMAND
     # ========================================================
@@ -421,34 +473,31 @@ class QGCRouteFollower:
         east_m,
     ):
         """
-        Compute horizontal navigation command for the UAV's
-        current local North/East position.
+        Compute horizontal guidance while tracking the active
+        QGC line segment.
 
-        Returns a dictionary containing:
+        The QGC mission defines the horizontal XY geometry.
+        Controllers/RL remain responsible only for desired
+        altitude and forward speed.
 
-            route_index
-            route_direction
-            turnaround_count
-            route_complete
-            distance_m
-            unit_n
-            unit_e
-            yaw_deg
-            target_north_m
-            target_east_m
+        Guidance method:
+            1. identify active waypoint segment;
+            2. project UAV position onto that segment;
+            3. place a look-ahead point along the segment;
+            4. steer toward the look-ahead point;
+            5. advance to the next segment only when the
+               current waypoint is reached.
+
+        This provides cross-track correction and prevents the
+        vehicle from simply chasing waypoint points.
         """
 
-        north_m = float(
-            north_m
-        )
+        north_m = float(north_m)
+        east_m = float(east_m)
 
-        east_m = float(
-            east_m
-        )
-
-        # ----------------------------------------------------
-        # SINGLE MISSION ALREADY FINISHED
-        # ----------------------------------------------------
+        # ====================================================
+        # COMPLETED SINGLE MISSION
+        # ====================================================
 
         if (
             self.mode == "single"
@@ -468,9 +517,7 @@ class QGCRouteFollower:
 
             return {
                 "route_index":
-                    int(
-                        self.last_index
-                    ),
+                    int(self.last_index),
 
                 "route_direction":
                     1,
@@ -484,11 +531,8 @@ class QGCRouteFollower:
                     True,
 
                 "distance_m":
-                    float(
-                        distance
-                    ),
+                    float(distance),
 
-                # Stop horizontal translation.
                 "unit_n":
                     0.0,
 
@@ -509,16 +553,27 @@ class QGCRouteFollower:
                     float(
                         target["east_m"]
                     ),
+
+                "guidance_north_m":
+                    float(
+                        target["north_m"]
+                    ),
+
+                "guidance_east_m":
+                    float(
+                        target["east_m"]
+                    ),
+
+                "cross_track_error_m":
+                    0.0,
+
+                "segment_progress":
+                    1.0,
             }
 
-        # ----------------------------------------------------
-        # ADVANCE THROUGH ALREADY-REACHED WAYPOINTS
-        # ----------------------------------------------------
-        #
-        # A loop is used because the vehicle may enter a large
-        # acceptance sphere at speed and effectively satisfy
-        # more than one very closely spaced waypoint.
-        # ----------------------------------------------------
+        # ====================================================
+        # ADVANCE REACHED WAYPOINTS
+        # ====================================================
 
         max_advances = (
             self.num_waypoints + 2
@@ -545,9 +600,7 @@ class QGCRouteFollower:
             ):
                 break
 
-            # In single mode, reaching the final waypoint
-            # completes the held-out mission.
-
+            # Final waypoint in single mission.
             if (
                 self.mode == "single"
                 and
@@ -556,50 +609,316 @@ class QGCRouteFollower:
             ):
 
                 self.completed = True
-
                 break
 
             self._advance_target()
 
-        # ----------------------------------------------------
-        # REFETCH TARGET AFTER POSSIBLE ADVANCE
-        # ----------------------------------------------------
+        # ====================================================
+        # TARGET WAYPOINT
+        # ====================================================
 
-        target = (
-            self.current_waypoint()
+        target_index = int(
+            self.route_index
         )
 
-        dn = (
-            float(
-                target["north_m"]
+        target = self.waypoints[
+            target_index
+        ]
+
+        target_n = float(
+            target["north_m"]
+        )
+
+        target_e = float(
+            target["east_m"]
+        )
+
+        distance = distance_2d(
+            north_m,
+            east_m,
+            target_n,
+            target_e,
+        )
+
+        # ====================================================
+        # DETERMINE ACTIVE SEGMENT START
+        # ====================================================
+
+        if self.direction > 0:
+
+            # Forward:
+            # previous waypoint -> target waypoint
+
+            start_index = max(
+                0,
+                target_index - 1,
             )
+
+        else:
+
+            # Reverse:
+            # higher-index waypoint -> target waypoint
+
+            start_index = min(
+                self.last_index,
+                target_index + 1,
+            )
+
+        segment_start = (
+            self.waypoints[
+                start_index
+            ]
+        )
+
+        start_n = float(
+            segment_start["north_m"]
+        )
+
+        start_e = float(
+            segment_start["east_m"]
+        )
+
+        # Directed segment:
+        # start -> current target
+
+        seg_n = (
+            target_n
+            - start_n
+        )
+
+        seg_e = (
+            target_e
+            - start_e
+        )
+
+        seg_length = math.hypot(
+            seg_n,
+            seg_e,
+        )
+
+        # ====================================================
+        # DEGENERATE SEGMENT
+        # ====================================================
+
+        if seg_length < 1e-9:
+
+            dn = (
+                target_n
+                - north_m
+            )
+
+            de = (
+                target_e
+                - east_m
+            )
+
+            d = math.hypot(
+                dn,
+                de,
+            )
+
+            if d > 1e-9:
+
+                unit_n = (
+                    dn / d
+                )
+
+                unit_e = (
+                    de / d
+                )
+
+                yaw_deg = heading_deg(
+                    unit_n,
+                    unit_e,
+                )
+
+            else:
+
+                unit_n = (
+                    self._last_unit_n
+                )
+
+                unit_e = (
+                    self._last_unit_e
+                )
+
+                yaw_deg = (
+                    self._last_yaw_deg
+                )
+
+            return {
+                "route_index":
+                    int(
+                        self.route_index
+                    ),
+
+                "route_direction":
+                    int(
+                        self.direction
+                    ),
+
+                "turnaround_count":
+                    int(
+                        self.turnaround_count
+                    ),
+
+                "route_complete":
+                    bool(
+                        self.completed
+                    ),
+
+                "distance_m":
+                    float(distance),
+
+                "unit_n":
+                    float(unit_n),
+
+                "unit_e":
+                    float(unit_e),
+
+                "yaw_deg":
+                    float(yaw_deg),
+
+                "target_north_m":
+                    target_n,
+
+                "target_east_m":
+                    target_e,
+
+                "guidance_north_m":
+                    target_n,
+
+                "guidance_east_m":
+                    target_e,
+
+                "cross_track_error_m":
+                    float(distance),
+
+                "segment_progress":
+                    0.0,
+            }
+
+        # ====================================================
+        # PROJECT UAV ONTO ACTIVE QGC LINE SEGMENT
+        # ====================================================
+
+        rel_n = (
+            north_m
+            - start_n
+        )
+
+        rel_e = (
+            east_m
+            - start_e
+        )
+
+        seg_length_sq = (
+            seg_length
+            * seg_length
+        )
+
+        projection_raw = (
+            (
+                rel_n * seg_n
+                +
+                rel_e * seg_e
+            )
+            /
+            seg_length_sq
+        )
+
+        projection = max(
+            0.0,
+            min(
+                1.0,
+                projection_raw,
+            ),
+        )
+
+        projected_n = (
+            start_n
+            + projection * seg_n
+        )
+
+        projected_e = (
+            start_e
+            + projection * seg_e
+        )
+
+        # Cross-track distance to desired survey line.
+        cross_n = (
+            projected_n
             - north_m
         )
 
-        de = (
-            float(
-                target["east_m"]
-            )
+        cross_e = (
+            projected_e
             - east_m
         )
 
-        distance = math.hypot(
-            dn,
-            de,
+        cross_track_error = (
+            math.hypot(
+                cross_n,
+                cross_e,
+            )
         )
 
-        # ----------------------------------------------------
-        # DIRECTION VECTOR
-        # ----------------------------------------------------
+        # ====================================================
+        # LOOK-AHEAD POINT ON THE QGC SEGMENT
+        # ====================================================
 
-        if distance > 1e-9:
+        lookahead_fraction = (
+            self.lookahead_m
+            / seg_length
+        )
+
+        guidance_progress = min(
+            1.0,
+            projection
+            + lookahead_fraction,
+        )
+
+        guidance_n = (
+            start_n
+            + guidance_progress
+            * seg_n
+        )
+
+        guidance_e = (
+            start_e
+            + guidance_progress
+            * seg_e
+        )
+
+        # ====================================================
+        # STEER TOWARD LOOK-AHEAD POINT
+        # ====================================================
+
+        guide_dn = (
+            guidance_n
+            - north_m
+        )
+
+        guide_de = (
+            guidance_e
+            - east_m
+        )
+
+        guide_distance = math.hypot(
+            guide_dn,
+            guide_de,
+        )
+
+        if guide_distance > 1e-9:
 
             unit_n = (
-                dn / distance
+                guide_dn
+                / guide_distance
             )
 
             unit_e = (
-                de / distance
+                guide_de
+                / guide_distance
             )
 
             yaw_deg = heading_deg(
@@ -633,9 +952,9 @@ class QGCRouteFollower:
                 self._last_yaw_deg
             )
 
-        # ----------------------------------------------------
-        # SINGLE MODE FINAL WAYPOINT
-        # ----------------------------------------------------
+        # ====================================================
+        # SINGLE-MISSION STOP
+        # ====================================================
 
         if (
             self.mode == "single"
@@ -667,32 +986,37 @@ class QGCRouteFollower:
                 ),
 
             "distance_m":
-                float(
-                    distance
-                ),
+                float(distance),
 
             "unit_n":
-                float(
-                    unit_n
-                ),
+                float(unit_n),
 
             "unit_e":
-                float(
-                    unit_e
-                ),
+                float(unit_e),
 
             "yaw_deg":
-                float(
-                    yaw_deg
-                ),
+                float(yaw_deg),
 
             "target_north_m":
-                float(
-                    target["north_m"]
-                ),
+                float(target_n),
 
             "target_east_m":
+                float(target_e),
+
+            "guidance_north_m":
+                float(guidance_n),
+
+            "guidance_east_m":
+                float(guidance_e),
+
+            "cross_track_error_m":
                 float(
-                    target["east_m"]
+                    cross_track_error
+                ),
+
+            "segment_progress":
+                float(
+                    projection
                 ),
         }
+

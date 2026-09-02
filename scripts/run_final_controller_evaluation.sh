@@ -1,224 +1,313 @@
 #!/usr/bin/env bash
 
-set -e
+set -euo pipefail
 
-PROJECT_DIR="$HOME/ros2_ws/src/uav_iqa_ddqn"
-VENV_PATH="${UAV_VENV:-$HOME/venvs/lar_iqa_wsl}"
 
 # ============================================================
-# USER SETTINGS
+# PROJECT
 # ============================================================
 
-# Number of evaluation episodes per controller.
-# Each episode = 50 control steps.
-EVAL_EPISODES="${EVAL_EPISODES:-200}"
+PROJECT_ROOT="$HOME/ros2_ws/src/uav_iqa_ddqn"
 
-STEPS_PER_EPISODE=50
+cd "$PROJECT_ROOT"
 
-# Choose which trained seed/checkpoint to evaluate.
-DDQN_SEED="${DDQN_SEED:-0}"
-PPO_SEED="${PPO_SEED:-0}"
+source "$HOME/venvs/lar_iqa_wsl/bin/activate"
 
-DDQN_CHECKPOINT="$PROJECT_DIR/rl/checkpoints/DDQN/seed${DDQN_SEED}/best_policy.pth"
-PPO_CHECKPOINT="$PROJECT_DIR/rl/checkpoints/PPO/seed${PPO_SEED}/best_policy.pth"
+export PYTHONPATH="$PROJECT_ROOT:${PYTHONPATH:-}"
 
-RESULTS_DIR="$PROJECT_DIR/evaluation/results"
-FIGURES_DIR="$PROJECT_DIR/evaluation/figures/controller_comparison"
 
 # ============================================================
-# ENVIRONMENT
+# FINAL EVALUATION SETTINGS
 # ============================================================
 
-source /opt/ros/humble/setup.bash
+# One continuous mission per controller.
+EVAL_EPISODES=1
 
-if [ -f "$VENV_PATH/bin/activate" ]; then
-    source "$VENV_PATH/bin/activate"
-else
-    echo "ERROR: Python environment not found:"
-    echo "$VENV_PATH"
-    exit 1
-fi
+# 50 warm-up steps = 30 s
+# 500 analysed steps = 300 s
+#
+# Total logged:
+# 550 x 0.6 s = 330 s
+#
+# Later the first 50 steps will be discarded.
+TOTAL_STEPS=550
 
-cd "$PROJECT_DIR"
+WARMUP_STEPS=50
+ANALYSIS_STEPS=500
 
-export PYTHONPATH="$PROJECT_DIR:$PYTHONPATH"
+QUALITY_TARGET=0.70
 
-mkdir -p "$RESULTS_DIR"
-mkdir -p "$FIGURES_DIR"
+RESULT_DIR="$PROJECT_ROOT/evaluation/results/final_controller_eval"
+
+mkdir -p "$RESULT_DIR"
+
 
 # ============================================================
-# PRE-FLIGHT CHECKS
+# HEADER
 # ============================================================
 
 echo
-echo "========================================"
+echo "======================================================================"
 echo " FINAL CONTROLLER EVALUATION"
-echo "========================================"
-echo "Episodes/controller : $EVAL_EPISODES"
-echo "Steps/episode       : $STEPS_PER_EPISODE"
-echo "DDQN seed           : $DDQN_SEED"
-echo "PPO seed            : $PPO_SEED"
-echo "========================================"
+echo "======================================================================"
 echo
+echo "Controllers:"
+echo "  1. Fixed"
+echo "  2. PID"
+echo "  3. DDQN seed 0"
+echo "  4. DDQN seed 1"
+echo "  5. DDQN seed 2"
+echo "  6. PPO seed 0"
+echo "  7. PPO seed 1"
+echo "  8. PPO seed 2"
+echo
+echo "Protocol:"
+echo "  Episodes             : $EVAL_EPISODES"
+echo "  Total steps/run      : $TOTAL_STEPS"
+echo "  Warm-up steps        : $WARMUP_STEPS"
+echo "  Analysed steps       : $ANALYSIS_STEPS"
+echo "  Step interval        : 0.6 s"
+echo "  Warm-up duration     : 30 s"
+echo "  Analysed duration    : 300 s"
+echo "  Quality target       : $QUALITY_TARGET"
+echo "  Altitude             : 10-60 m"
+echo "  Speed                : 1-10 m/s"
+echo "  Initial command      : 25 m / 4 m/s"
+echo
+echo "PID:"
+echo "  Kp                   : 12.0"
+echo "  Ki                   : 0.5"
+echo "  Kd                   : 2.0"
+echo
+echo "Results:"
+echo "  $RESULT_DIR"
+echo
+echo "======================================================================"
 
-echo "[CHECK] ROS topics..."
 
-if ! ros2 topic list | grep -qx "/lar_iqa/score"; then
-    echo "ERROR: /lar_iqa/score is not available."
-    echo "Start Gazebo/PX4 and the LAR-IQA ROS node first."
-    exit 1
+# ============================================================
+# RESET / PREPARATION PROMPT
+# ============================================================
+
+prepare_next_run () {
+
+    local NAME="$1"
+
+    echo
+    echo "======================================================================"
+    echo " PREPARE FOR: $NAME"
+    echo "======================================================================"
+    echo
+    echo "Before continuing:"
+    echo
+    echo "  - restore/restart the UAV simulation if required"
+    echo "  - make sure PX4/SITL is ready"
+    echo "  - make sure Gazebo is running normally"
+    echo "  - make sure the same QGC survey mission is loaded"
+    echo "  - make sure LAR-IQA is running"
+    echo "  - UAV evaluation will start from:"
+    echo "        altitude command = 25 m"
+    echo "        speed command    = 4 m/s"
+    echo
+    echo "Natural wind/light/haze variation remains enabled."
+    echo
+
+    read -r -p "Press Enter when ready to run $NAME..."
+}
+
+
+# ============================================================
+# RUN FUNCTION
+# ============================================================
+
+run_eval () {
+
+    local NAME="$1"
+    shift
+
+    echo
+    echo "======================================================================"
+    echo " RUNNING: $NAME"
+    echo "======================================================================"
+    echo
+
+    python3 -u evaluation/run_controller_evaluation.py \
+        "$@" \
+        --episodes "$EVAL_EPISODES" \
+        --steps "$TOTAL_STEPS"
+
+    echo
+    echo "======================================================================"
+    echo " COMPLETE: $NAME"
+    echo "======================================================================"
+}
+
+
+# ============================================================
+# REMOVE OLD FINAL RESULTS
+# ============================================================
+
+echo
+read -r -p \
+"Delete existing final evaluation CSVs before starting? [y/N] " ANSWER
+
+if [[ "$ANSWER" == "y" || "$ANSWER" == "Y" ]]; then
+
+    rm -f \
+        "$RESULT_DIR/fixed_evaluation.csv" \
+        "$RESULT_DIR/pid_evaluation.csv" \
+        "$RESULT_DIR/ddqn_seed0_evaluation.csv" \
+        "$RESULT_DIR/ddqn_seed1_evaluation.csv" \
+        "$RESULT_DIR/ddqn_seed2_evaluation.csv" \
+        "$RESULT_DIR/ppo_seed0_evaluation.csv" \
+        "$RESULT_DIR/ppo_seed1_evaluation.csv" \
+        "$RESULT_DIR/ppo_seed2_evaluation.csv"
+
+    echo "Old final evaluation CSVs removed."
+
 fi
 
-if ! ros2 topic list | grep -qx "/uav/wind_speed"; then
-    echo "ERROR: /uav/wind_speed is not available."
-    exit 1
-fi
-
-echo "[CHECK] simulation topics OK"
 
 # ============================================================
 # FIXED
 # ============================================================
 
-echo
-echo "========================================"
-echo " EVALUATING FIXED"
-echo "========================================"
+prepare_next_run "FIXED"
 
-python3 -u evaluation/run_controller_evaluation.py \
+run_eval \
+    "FIXED" \
     --controller fixed \
-    --episodes "$EVAL_EPISODES" \
-    --steps "$STEPS_PER_EPISODE" \
-    --output "$RESULTS_DIR/fixed_evaluation.csv"
+    --output "$RESULT_DIR/fixed_evaluation.csv"
 
-echo
-echo "Fixed evaluation complete."
-echo "Reset/restart the simulation if required before continuing."
-echo
-
-read -r -p "Press Enter when the UAV simulation is ready for PID..."
 
 # ============================================================
 # PID
 # ============================================================
 
-echo
-echo "========================================"
-echo " EVALUATING PID"
-echo "========================================"
+prepare_next_run "PID"
 
-python3 -u evaluation/run_controller_evaluation.py \
+run_eval \
+    "PID" \
     --controller pid \
-    --episodes "$EVAL_EPISODES" \
-    --steps "$STEPS_PER_EPISODE" \
-    --output "$RESULTS_DIR/pid_evaluation.csv"
+    --output "$RESULT_DIR/pid_evaluation.csv"
 
-echo
-echo "PID evaluation complete."
-echo
 
 # ============================================================
-# DDQN CHECKPOINT
+# DDQN SEED 0
 # ============================================================
 
-if [ ! -f "$DDQN_CHECKPOINT" ]; then
-    echo "ERROR: DDQN checkpoint not found:"
-    echo "$DDQN_CHECKPOINT"
-    exit 1
-fi
+prepare_next_run "DDQN SEED 0"
 
-read -r -p "Press Enter when the UAV simulation is ready for DDQN..."
-
-# ============================================================
-# DDQN
-# ============================================================
-
-echo
-echo "========================================"
-echo " EVALUATING DDQN"
-echo "========================================"
-
-python3 -u evaluation/run_controller_evaluation.py \
+run_eval \
+    "DDQN SEED 0" \
     --controller ddqn \
-    --episodes "$EVAL_EPISODES" \
-    --steps "$STEPS_PER_EPISODE" \
-    --checkpoint "$DDQN_CHECKPOINT" \
-    --output "$RESULTS_DIR/ddqn_evaluation.csv"
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/DDQN/seed0/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ddqn_seed0_evaluation.csv"
 
-echo
-echo "DDQN evaluation complete."
-echo
 
 # ============================================================
-# PPO CHECKPOINT
+# DDQN SEED 1
 # ============================================================
 
-if [ ! -f "$PPO_CHECKPOINT" ]; then
-    echo "ERROR: PPO checkpoint not found:"
-    echo "$PPO_CHECKPOINT"
-    exit 1
-fi
+prepare_next_run "DDQN SEED 1"
 
-read -r -p "Press Enter when the UAV simulation is ready for PPO..."
+run_eval \
+    "DDQN SEED 1" \
+    --controller ddqn \
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/DDQN/seed1/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ddqn_seed1_evaluation.csv"
+
 
 # ============================================================
-# PPO
+# DDQN SEED 2
 # ============================================================
 
-echo
-echo "========================================"
-echo " EVALUATING PPO"
-echo "========================================"
+prepare_next_run "DDQN SEED 2"
 
-python3 -u evaluation/run_controller_evaluation.py \
+run_eval \
+    "DDQN SEED 2" \
+    --controller ddqn \
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/DDQN/seed2/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ddqn_seed2_evaluation.csv"
+
+
+# ============================================================
+# PPO SEED 0
+# ============================================================
+
+prepare_next_run "PPO SEED 0"
+
+run_eval \
+    "PPO SEED 0" \
     --controller ppo \
-    --episodes "$EVAL_EPISODES" \
-    --steps "$STEPS_PER_EPISODE" \
-    --checkpoint "$PPO_CHECKPOINT" \
-    --output "$RESULTS_DIR/ppo_evaluation.csv"
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/PPO/seed0/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ppo_seed0_evaluation.csv"
 
-echo
-echo "PPO evaluation complete."
 
 # ============================================================
-# SUMMARY
+# PPO SEED 1
+# ============================================================
+
+prepare_next_run "PPO SEED 1"
+
+run_eval \
+    "PPO SEED 1" \
+    --controller ppo \
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/PPO/seed1/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ppo_seed1_evaluation.csv"
+
+
+# ============================================================
+# PPO SEED 2
+# ============================================================
+
+prepare_next_run "PPO SEED 2"
+
+run_eval \
+    "PPO SEED 2" \
+    --controller ppo \
+    --checkpoint \
+    "$PROJECT_ROOT/rl/checkpoints/PPO/seed2/best_policy.pth" \
+    --output \
+    "$RESULT_DIR/ppo_seed2_evaluation.csv"
+
+
+# ============================================================
+# FINISHED
 # ============================================================
 
 echo
-echo "========================================"
-echo " BUILDING SUMMARY"
-echo "========================================"
+echo "======================================================================"
+echo " ALL FINAL CONTROLLER EVALUATIONS COMPLETED"
+echo "======================================================================"
+echo
 
-python3 evaluation/summarize_controller_results.py \
-    "$RESULTS_DIR/fixed_evaluation.csv" \
-    "$RESULTS_DIR/pid_evaluation.csv" \
-    "$RESULTS_DIR/ddqn_evaluation.csv" \
-    "$RESULTS_DIR/ppo_evaluation.csv" \
-    --output "$RESULTS_DIR/controller_summary.csv"
-
-# ============================================================
-# FIGURES
-# ============================================================
+ls -lh "$RESULT_DIR"
 
 echo
-echo "========================================"
-echo " BUILDING FIGURES"
-echo "========================================"
-
-python3 evaluation/plot_controller_comparison.py \
-    "$RESULTS_DIR/fixed_evaluation.csv" \
-    "$RESULTS_DIR/pid_evaluation.csv" \
-    "$RESULTS_DIR/ddqn_evaluation.csv" \
-    "$RESULTS_DIR/ppo_evaluation.csv" \
-    --output_dir "$FIGURES_DIR"
-
+echo "Expected files:"
 echo
-echo "========================================"
-echo " FINAL EVALUATION COMPLETE"
-echo "========================================"
+echo "  fixed_evaluation.csv"
+echo "  pid_evaluation.csv"
+echo "  ddqn_seed0_evaluation.csv"
+echo "  ddqn_seed1_evaluation.csv"
+echo "  ddqn_seed2_evaluation.csv"
+echo "  ppo_seed0_evaluation.csv"
+echo "  ppo_seed1_evaluation.csv"
+echo "  ppo_seed2_evaluation.csv"
 echo
-echo "Summary:"
-echo "$RESULTS_DIR/controller_summary.csv"
+echo "IMPORTANT:"
+echo "  During analysis, discard the first $WARMUP_STEPS steps"
+echo "  from every run and analyse the following $ANALYSIS_STEPS steps."
 echo
-echo "Figures:"
-echo "$FIGURES_DIR"
+echo "======================================================================"

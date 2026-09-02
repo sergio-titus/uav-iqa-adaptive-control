@@ -15,7 +15,12 @@ import yaml
 
 from torch.utils.tensorboard import SummaryWriter
 
-from rl.uav_lar_iqa_env import UAVLARIQAEnv
+from rl.uav_iqa_env import UAVIQAEnv
+from rl.resume_checkpoint import (
+    RESUME_INTERVAL,
+    save_ddqn_resume,
+    load_ddqn_resume,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,7 +160,7 @@ def epsilon_by_step(
 
 
 # ============================================================
-# WAIT FOR LIVE LAR-IQA
+# WAIT FOR LIVE GloTAR
 # ============================================================
 
 def wait_for_quality(
@@ -163,15 +168,15 @@ def wait_for_quality(
     timeout_s=60.0,
 ):
     """
-    Do not start RL training using the neutral Q=0.65
-    fallback.
+    Do not start RL training before a real fresh GloTAR
+    quality measurement is available.
 
-    Training begins only after at least one real LAR-IQA
+    Training begins only after at least one real GloTAR
     score has been received.
     """
 
     print(
-        "[DDQN] waiting for live LAR-IQA..."
+        "[DDQN] waiting for live GloTAR..."
     )
 
     deadline = (
@@ -184,10 +189,7 @@ def wait_for_quality(
         < deadline
     ):
 
-        rclpy.spin_once(
-            env,
-            timeout_sec=0.1,
-        )
+        time.sleep(0.1)
 
         if (
             env.quality is not None
@@ -195,14 +197,14 @@ def wait_for_quality(
         ):
 
             print(
-                f"[DDQN] LAR-IQA ready: "
+                f"[DDQN] GloTAR ready: "
                 f"Q={env.quality:.4f}"
             )
 
             return
 
     raise RuntimeError(
-        "No fresh LAR-IQA score received "
+        "No fresh GloTAR score received "
         "before DDQN training."
     )
 
@@ -266,7 +268,7 @@ def train(args):
 
     rclpy.init()
 
-    env = UAVLARIQAEnv()
+    env = UAVIQAEnv()
 
     obs_dim = int(
         env.obs_dim
@@ -417,7 +419,7 @@ def train(args):
         "========================================"
     )
     print(
-        " DDQN LAR-IQA TRAINING"
+        " DDQN GloTAR TRAINING"
     )
     print(
         "========================================"
@@ -484,6 +486,90 @@ def train(args):
 
     last_loss = 0.0
 
+    # --------------------------------------------------------
+    # CRASH-RESUME STATE
+    # --------------------------------------------------------
+
+    start_episode = 0
+    last_completed_episode = -1
+
+    resume_path = (
+        checkpoint_dir
+        / "resume_latest.pth"
+    )
+
+    if args.resume:
+
+        if not resume_path.exists():
+            raise FileNotFoundError(
+                "--resume requested but no full resume "
+                f"checkpoint exists: {resume_path}"
+            )
+
+        state = load_ddqn_resume(
+            resume_path,
+            expected_seed=seed,
+            policy_net=policy_net,
+            target_net=target_net,
+            optimizer=optimizer,
+            replay=replay,
+        )
+
+        start_episode = int(
+            state["start_episode"]
+        )
+
+        global_step = int(
+            state["global_step"]
+        )
+
+        best_return = float(
+            state["best_return"]
+        )
+
+        recent_returns = (
+            state["recent_returns"]
+        )
+
+        last_completed_episode = (
+            start_episode - 1
+        )
+
+        print()
+        print(
+            "========================================"
+        )
+        print(
+            " DDQN FULL RESUME"
+        )
+        print(
+            "========================================"
+        )
+        print(
+            f"Checkpoint         : {resume_path}"
+        )
+        print(
+            f"Next episode       : {start_episode}"
+        )
+        print(
+            f"Global step        : {global_step}"
+        )
+        print(
+            f"Replay transitions : {len(replay)}"
+        )
+        print(
+            f"Recent returns     : "
+            f"{len(recent_returns)}"
+        )
+        print(
+            f"Best mean30        : "
+            f"{best_return:.4f}"
+        )
+        print(
+            "========================================"
+        )
+        print()
+
     # ========================================================
     # EPISODES
     # ========================================================
@@ -491,6 +577,7 @@ def train(args):
     try:
 
         for episode in range(
+            start_episode,
             episodes
         ):
 
@@ -505,6 +592,34 @@ def train(args):
             speed_values = []
             wind_values = []
             reward_values = []
+
+            # =============================================
+            # STALL / NAVIGATION DIAGNOSTICS
+            # =============================================
+            #
+            # These values are diagnostic only.
+            # They do NOT modify the RL state, action,
+            # reward, replay buffer or vehicle commands.
+            #
+            # They allow us to distinguish:
+            #
+            #   commanded speed
+            #       vs.
+            #   actual MAVSDK ground speed
+            #
+            # and determine whether a low-speed condition
+            # is caused by the learned policy, route
+            # guidance or PX4/offboard execution.
+            # =============================================
+
+            commanded_speed_values = []
+            commanded_altitude_values = []
+
+            route_index_values = []
+            route_direction_values = []
+
+            distance_to_waypoint_values = []
+            turnaround_values = []
 
             acceptable_count = 0
             efficient_region_count = 0
@@ -650,6 +765,74 @@ def train(args):
                 reward_values.append(
                     float(reward)
                 )
+
+                # =============================================
+                # STALL / NAVIGATION DIAGNOSTICS
+                # =============================================
+
+                commanded_speed_values.append(
+                    float(
+                        info[
+                            "commanded_speed_mps"
+                        ]
+                    )
+                )
+
+                commanded_altitude_values.append(
+                    float(
+                        info[
+                            "commanded_altitude_m"
+                        ]
+                    )
+                )
+
+                if (
+                    "route_index"
+                    in info
+                ):
+                    route_index_values.append(
+                        int(
+                            info[
+                                "route_index"
+                            ]
+                        )
+                    )
+
+                if (
+                    "route_direction"
+                    in info
+                ):
+                    route_direction_values.append(
+                        int(
+                            info[
+                                "route_direction"
+                            ]
+                        )
+                    )
+
+                if (
+                    "distance_to_waypoint_m"
+                    in info
+                ):
+                    distance_to_waypoint_values.append(
+                        float(
+                            info[
+                                "distance_to_waypoint_m"
+                            ]
+                        )
+                    )
+
+                if (
+                    "turnaround_count"
+                    in info
+                ):
+                    turnaround_values.append(
+                        int(
+                            info[
+                                "turnaround_count"
+                            ]
+                        )
+                    )
 
                 if info[
                     "quality_acceptable"
@@ -872,12 +1055,125 @@ def train(args):
                 )
             )
 
+            # =============================================
+            # STALL / NAVIGATION DIAGNOSTIC STATISTICS
+            # =============================================
+
+            mean_commanded_speed = (
+                float(
+                    np.mean(
+                        commanded_speed_values
+                    )
+                )
+                if commanded_speed_values
+                else float("nan")
+            )
+
+            min_commanded_speed = (
+                float(
+                    np.min(
+                        commanded_speed_values
+                    )
+                )
+                if commanded_speed_values
+                else float("nan")
+            )
+
+            max_commanded_speed = (
+                float(
+                    np.max(
+                        commanded_speed_values
+                    )
+                )
+                if commanded_speed_values
+                else float("nan")
+            )
+
+            mean_commanded_altitude = (
+                float(
+                    np.mean(
+                        commanded_altitude_values
+                    )
+                )
+                if commanded_altitude_values
+                else float("nan")
+            )
+
+            final_route_index = (
+                int(
+                    route_index_values[-1]
+                )
+                if route_index_values
+                else -1
+            )
+
+            final_route_direction = (
+                int(
+                    route_direction_values[-1]
+                )
+                if route_direction_values
+                else 0
+            )
+
+            mean_distance_to_waypoint = (
+                float(
+                    np.mean(
+                        distance_to_waypoint_values
+                    )
+                )
+                if distance_to_waypoint_values
+                else float("nan")
+            )
+
+            min_distance_to_waypoint = (
+                float(
+                    np.min(
+                        distance_to_waypoint_values
+                    )
+                )
+                if distance_to_waypoint_values
+                else float("nan")
+            )
+
+            final_turnaround_diag = (
+                int(
+                    turnaround_values[-1]
+                )
+                if turnaround_values
+                else -1
+            )
+
+            # Actual / commanded speed ratio.
+            #
+            # Near 1:
+            #     vehicle approximately tracks command.
+            #
+            # Near 0 while commanded speed is high:
+            #     likely PX4/navigation/execution problem.
+            #
+            # Command itself near 1 m/s:
+            #     policy has driven speed toward lower limit.
+
+            speed_tracking_ratio = (
+                mean_speed
+                / mean_commanded_speed
+                if (
+                    np.isfinite(
+                        mean_commanded_speed
+                    )
+                    and
+                    mean_commanded_speed
+                    > 1e-6
+                )
+                else float("nan")
+            )
+
             fraction_ge_target = (
                 acceptable_count
                 / n_steps
             )
 
-            fraction_065_070 = (
+            fraction_target_to_sat = (
                 efficient_region_count
                 / n_steps
             )
@@ -937,14 +1233,14 @@ def train(args):
             )
 
             writer.add_scalar(
-                "episode/fraction_ge_065",
+                "episode/fraction_ge_target",
                 fraction_ge_target,
                 episode,
             )
 
             writer.add_scalar(
-                "episode/fraction_065_070",
-                fraction_065_070,
+                "episode/fraction_target_to_sat",
+                fraction_target_to_sat,
                 episode,
             )
 
@@ -963,6 +1259,70 @@ def train(args):
             writer.add_scalar(
                 "episode/mean_speed",
                 mean_speed,
+                episode,
+            )
+
+            # =============================================
+            # STALL / NAVIGATION DIAGNOSTICS
+            # =============================================
+
+            writer.add_scalar(
+                "diagnostics/mean_commanded_speed",
+                mean_commanded_speed,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/min_commanded_speed",
+                min_commanded_speed,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/max_commanded_speed",
+                max_commanded_speed,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/speed_tracking_ratio",
+                speed_tracking_ratio,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/mean_commanded_altitude",
+                mean_commanded_altitude,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/route_index",
+                final_route_index,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/route_direction",
+                final_route_direction,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/mean_distance_to_waypoint",
+                mean_distance_to_waypoint,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/min_distance_to_waypoint",
+                min_distance_to_waypoint,
+                episode,
+            )
+
+            writer.add_scalar(
+                "diagnostics/turnaround_count",
+                final_turnaround_diag,
                 episode,
             )
 
@@ -1005,9 +1365,16 @@ def train(args):
                 f"R={episode_return:7.2f} | "
                 f"mean30={mean30:7.2f} | "
                 f"Q={mean_quality:.3f} | "
-                f"Q>=.65={fraction_ge_target:.2f} | "
+                f"Q>=target={fraction_ge_target:.2f} | "
                 f"h={mean_altitude:.1f}m | "
+                f"cmd_h={mean_commanded_altitude:.1f}m | "
                 f"v={mean_speed:.1f}m/s | "
+                f"cmd_v={mean_commanded_speed:.1f}m/s | "
+                f"track={speed_tracking_ratio:.2f} | "
+                f"wp={final_route_index} | "
+                f"dir={final_route_direction:+d} | "
+                f"d_wp={mean_distance_to_waypoint:.1f}m | "
+                f"turn={final_turnaround_diag} | "
                 f"eps={epsilon:.3f} | "
                 f"loss={last_loss:.4f}"
             )
@@ -1017,12 +1384,13 @@ def train(args):
             # =================================================
 
             if (
-                episode_return
-                > best_return
+                len(recent_returns) == 30
+                and
+                mean30 > best_return
             ):
 
                 best_return = (
-                    episode_return
+                    mean30
                 )
 
                 torch.save(
@@ -1061,7 +1429,64 @@ def train(args):
                     / "best_policy.pth",
                 )
 
-            # Periodic flush.
+            # =================================================
+            # FULL CRASH-RESUME CHECKPOINT
+            # =================================================
+
+            last_completed_episode = (
+                episode
+            )
+
+            completed_episodes = (
+                episode + 1
+            )
+
+            if (
+                completed_episodes
+                % RESUME_INTERVAL
+                == 0
+            ):
+
+                historical_path = (
+                    checkpoint_dir
+                    / (
+                        f"resume_ep"
+                        f"{completed_episodes:04d}.pth"
+                    )
+                )
+
+                save_ddqn_resume(
+                    historical_path,
+                    seed=seed,
+                    episode=episode,
+                    global_step=global_step,
+                    obs_dim=obs_dim,
+                    n_actions=n_actions,
+                    policy_net=policy_net,
+                    target_net=target_net,
+                    optimizer=optimizer,
+                    replay=replay,
+                    recent_returns=recent_returns,
+                    best_return=best_return,
+                )
+
+                save_ddqn_resume(
+                    checkpoint_dir
+                    / "resume_latest.pth",
+                    seed=seed,
+                    episode=episode,
+                    global_step=global_step,
+                    obs_dim=obs_dim,
+                    n_actions=n_actions,
+                    policy_net=policy_net,
+                    target_net=target_net,
+                    optimizer=optimizer,
+                    replay=replay,
+                    recent_returns=recent_returns,
+                    best_return=best_return,
+                )
+
+            # Periodic TensorBoard flush.
             writer.flush()
 
     except KeyboardInterrupt:
@@ -1073,7 +1498,34 @@ def train(args):
     finally:
 
         # ----------------------------------------------------
-        # LAST CHECKPOINT
+        # FULL RESUME CHECKPOINT ON EXIT
+        # ----------------------------------------------------
+        #
+        # This catches graceful Ctrl+C and Python exceptions.
+        # A hard power/WSL crash falls back to the most recent
+        # 150-episode periodic checkpoint.
+        # ----------------------------------------------------
+
+        if last_completed_episode >= 0:
+
+            save_ddqn_resume(
+                checkpoint_dir
+                / "resume_latest.pth",
+                seed=seed,
+                episode=last_completed_episode,
+                global_step=global_step,
+                obs_dim=obs_dim,
+                n_actions=n_actions,
+                policy_net=policy_net,
+                target_net=target_net,
+                optimizer=optimizer,
+                replay=replay,
+                recent_returns=recent_returns,
+                best_return=best_return,
+            )
+
+        # ----------------------------------------------------
+        # LAST LIGHTWEIGHT CHECKPOINT
         # ----------------------------------------------------
 
         torch.save(
@@ -1129,7 +1581,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "DDQN training for "
-            "LAR-IQA-aware UAV control."
+            "GloTAR-aware UAV control."
         )
     )
 
@@ -1143,6 +1595,15 @@ def main():
         "--episodes",
         type=int,
         default=None,
+    )
+
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help=(
+            "Resume this seed from resume_latest.pth, "
+            "including replay buffer and optimizer state."
+        ),
     )
 
     args = parser.parse_args()

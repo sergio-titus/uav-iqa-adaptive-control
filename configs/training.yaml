@@ -45,18 +45,18 @@ ddqn:
 # ============================================================
 
 ppo:
-  learning_rate: 0.0003
+  learning_rate: 0.0001
 
-  # Each PPO rollout is the current 50-step episode.
-  update_epochs: 10
+  update_epochs: 4
 
-  # Since an episode contains only 50 transitions, the current
-  # rollout normally forms one minibatch. This parameter remains
-  # explicit for future changes to episode length.
   minibatch_size: 64
 
   clip_ratio: 0.20
+
   gae_lambda: 0.95
 
-  entropy_coef: 0.01
+  entropy_coef: 0.02
+
   value_coef: 0.50
+
+  rollout_steps: 200
