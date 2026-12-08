@@ -406,7 +406,6 @@ If you use this repository or framework in your research, please cite the associ
 > K. T. S. Aglin, A. K. Muchiri, and C. Nkundineza,  
 > “Perception-Driven UAV Control for Image-Quality-Aware Agricultural Monitoring Using DDQN and PPO.”
 
-The complete journal citation and DOI will be added after publication.
 
 ## License
 
